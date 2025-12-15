@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NEON VORTEX: 终极流体</title>
+    <style>
+        body {
+            margin: 0;
+            background-color: #000;
+            overflow: hidden;
+            font-family: 'Segoe UI', sans-serif;
+            color: white;
+        }
+        canvas { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100%; 
+            height: 100%;
+        }
+        #videoSource { display: none; }
+        
+        /* 极简UI，鼠标靠近显示 */
+        #ui-layer {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            text-align: right;
+            opacity: 0.3;
+            transition: opacity 0.5s;
+            pointer-events: auto;
+            background: linear-gradient(90deg, transparent, rgba(0,0,0,0.8));
+            padding: 20px;
+            border-radius: 8px;
+        }
+        #ui-layer:hover { opacity: 1; }
+        
+        h1 { margin: 0; font-size: 24px; letter-spacing: 2px; text-shadow: 0 0 10px #fff; font-weight: 300; }
+        p { margin: 5px 0 0; font-size: 12px; color: #aaa; }
+        
+        .stat { font-family: monospace; color: #0f0; margin-top: 5px; }
+    </style>
+</head>
+<body>
+
+<video id="videoSource" playsinline autoplay muted></video>
+<canvas id="mainCanvas"></canvas>
+
+<div id="ui-layer">
+    <h1>NEON VORTEX</h1>
+    <p>Move / Wave to Generate Energy</p>
+    <div class="stat">PARTICLES: <span id="p-count">0</span></div>
+    <div class="stat">FPS: <span id="fps">0</span></div>
+</div>
+
+<script>
+    /**
+     * 核心设计思路：
+     * 1. 使用 TypedArray (Float32Array) 存储粒子数据，比普通对象数组快10倍。
+     * 2. 颜色计算：使用 HSL 色彩空间，Hue(色相) = 粒子的运动角度。
+     * 3. 物理引擎：亮度梯度作为势能，粒子自然滑向图像边缘。
+     */
+
+    const canvas = document.getElementById('mainCanvas');
+    const ctx = canvas.getContext('2d', { alpha: false }); // 关闭alpha通道极速渲染
+    const video = document.getElementById('videoSource');
+    
+    // --- 配置中心 ---
+    const CONF = {
+        count: 20000,          // 粒子数量 (如果卡顿请降至 10000)
+        size: 1.5,             // 粒子粗细
+        speed: 3.5,            // 最大速度
+        fade: 0.92,            // 拖尾残留 (0-1)，越高拖尾越长
+        colorSpeed: 1.5,       // 颜色变化速度
+        sampleStep: 6,         // 视频采样步长 (越小越精确但越慢)
+        noiseForce: 0.2,       // 混沌力度
+    };
+
+    let width, height;
+    let particles; // Float32Array: [x, y, vx, vy, life, ... ]
+    // 粒子属性索引
+    const P_X = 0, P_Y = 1, P_VX = 2, P_VY = 3, P_LIFE = 4;
+    const P_STRIDE = 5; // 每个粒子占用5个浮点数
+
+    // 辅助画布
+    const tempCanvas = document.createElement('canvas');
+    const tempCtx = tempCanvas.getContext('2d', { willReadFrequently: true });
+    
+    // 性能监控
+    let lastTime = 0;
+    let frames = 0;
+    const fpsElem = document.getElementById('fps');
+    const countElem = document.getElementById('p-count');
+
+    // 简易噪声 (用于增加不确定性)
+    function fastRandom() {
+        return Math.random() * 2 - 1;
+    }
+
+    async function setupCamera() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 } }
+            });
+            video.srcObject = stream;
+            video.onloadedmetadata = () => {
+                video.play();
+                resize();
+                initParticles();
+                requestAnimationFrame(loop);
+            };
+        } catch (e) {
+            console.error(e);
+            alert("需要摄像头权限来驱动流体");
+        }
+    }
+
+    function resize() {
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = width;
+        canvas.height = height;
+        
+        // 镜像处理
+        ctx.setTransform(-1, 0, 0, 1, width, 0); 
+
+        // 采样画布尺寸 (不需要太高清，低分辨率反而有更酷的抽象感)
+        tempCanvas.width = 160; 
+        tempCanvas.height = 120;
+    }
+    window.addEventListener('resize', resize);
+
+    function initParticles() {
+        const totalFloats = CONF.count * P_STRIDE;
+        particles = new Float32Array(totalFloats);
+        
+        for (let i = 0; i < CONF.count; i++) {
+            resetParticle(i, true);
+        }
+        countElem.innerText = CONF.count;
+    }
+
+    function resetParticle(i, randomPos = false) {
+        const idx = i * P_STRIDE;
+        particles[idx + P_X] = randomPos ? Math.random() * width : Math.random() * width;
+        particles[idx + P_Y] = randomPos ? Math.random() * height : Math.random() * height;
+        particles[idx + P_VX] = 0;
+        particles[idx + P_VY] = 0;
+        particles[idx + P_LIFE] = Math.random() * 100 + 50;
+    }
+
+    function loop(timestamp) {
+        // FPS 计算
+        frames++;
+        if (timestamp - lastTime >= 1000) {
+            fpsElem.innerText = frames;
+            frames = 0;
+            lastTime = timestamp;
+        }
+
+        // 1. 视觉残留处理 (Magic Fade)
+        // 使用 source-over 覆盖一层半透明黑色，但带有微小的缩放，制造"隧道效应"
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = `rgba(0, 0, 0, ${1 - CONF.fade})`;
+        ctx.fillRect(0, 0, width, height);
+        
+        // 2. 获取视频数据
+        if (video.readyState === 4) {
+            tempCtx.drawImage(video, 0, 0, tempCanvas.width, tempCanvas.height);
+            // 获取像素数据
+            const frame = tempCtx.getImageData(0, 0, tempCanvas.width, tempCanvas.height);
+            const data = frame.data;
+            const tw = tempCanvas.width;
+            const th = tempCanvas.height;
+
+            // 3. 渲染模式：颜色减淡 (Lighter / Screen) -> 增加发光感
+            ctx.globalCompositeOperation = 'screen'; 
+            ctx.lineWidth = CONF.size;
+
+            // 批量处理粒子
+            // 提示：不在循环里创建对象，极致优化
+            let px, py, pvx, pvy, life;
+            let tx, ty, t_idx, r, g, b, bright;
+            let angle, speed, hue, forceX, forceY;
+
+            for (let i = 0; i < CONF.count; i++) {
+                const idx = i * P_STRIDE;
+                
+                px = particles[idx + P_X];
+                py = particles[idx + P_Y];
+                pvx = particles[idx + P_VX];
+                pvy = particles[idx + P_VY];
+                life = particles[idx + P_LIFE];
+
+                // 映射到小图坐标
+                tx = (px / width * tw) | 0;
+                ty = (py / height * th) | 0;
+
+                if (tx >= 0 && tx < tw && ty >= 0 && ty < th) {
+                    t_idx = (ty * tw + tx) * 4;
+                    r = data[t_idx];
+                    g = data[t_idx + 1];
+                    b = data[t_idx + 2];
+                    bright = (r + g + b) / 3;
+
+                    // --- 核心算法：流体梯度 ---
+                    // 计算当前点周围的亮度差，粒子会向"亮"的地方加速，或者沿着边缘流动
+                    // 这里我们做一个 trick：让粒子沿着亮度"等高线"流动 (垂直于梯度)
+                    
+                    // 获取右边和下边的亮度
+                    const rightIdx = t_idx + 4;
+                    const downIdx = t_idx + tw * 4;
+                    const bRight = (rightIdx < data.length) ? (data[rightIdx] + data[rightIdx+1] + data[rightIdx+2])/3 : bright;
+                    const bDown = (downIdx < data.length) ? (data[downIdx] + data[downIdx+1] + data[downIdx+2])/3 : bright;
+
+                    const dx = bRight - bright;
+                    const dy = bDown - bright;
+
+                    // 正常的流向：
+                    // forceX = dx; forceY = dy; (向亮处聚拢)
+                    
+                    // 酷炫的流向（旋涡状）：
+                    // 旋转梯度 90 度
+                    forceX = -dy; 
+                    forceY = dx;
+
+                    // 施加力
+                    pvx += forceX * 0.05;
+                    pvy += forceY * 0.05;
+                    
+                    // 增加一点随机扰动（布朗运动），让画面不那么死板
+                    pvx += fastRandom() * CONF.noiseForce;
+                    pvy += fastRandom() * CONF.noiseForce;
+
+                } else {
+                    bright = 0;
+                }
+
+                // 物理阻尼
+                pvx *= 0.92;
+                pvy *= 0.92;
+
+                // 速度限制
+                const currentSpeed = Math.sqrt(pvx*pvx + pvy*pvy);
+                if (currentSpeed > CONF.speed) {
+                    pvx = (pvx / currentSpeed) * CONF.speed;
+                    pvy = (pvy / currentSpeed) * CONF.speed;
+                }
+
+                // 更新位置
+                const nextX = px + pvx;
+                const nextY = py + pvy;
+
+                // --- 视觉绘制 ---
+                // 只有当粒子有一定速度时才绘制，且速度越快越亮
+                if (currentSpeed > 0.1) {
+                    // 颜色映射算法：
+                    // 1. 色相 (Hue): 由运动方向决定 (atan2) -> 0~360
+                    // 2. 饱和度 (Sat): 恒定 100%
+                    // 3. 亮度 (Lightness): 由速度决定，速度越快越接近白色(50%-80%)
+                    
+                    const dirAngle = Math.atan2(pvy, pvx); // -PI to PI
+                    let hue = (dirAngle * 180 / Math.PI) + 180; // 0-360
+                    
+                    // 增加时间偏移，让颜色不断轮转
+                    hue = (hue + timestamp * 0.05) % 360; 
+
+                    const lightness = Math.min(80, 40 + currentSpeed * 20);
+
+                    ctx.beginPath();
+                    ctx.strokeStyle = `hsl(${hue}, 100%, ${lightness}%)`;
+                    ctx.moveTo(px, py);
+                    ctx.lineTo(nextX, nextY);
+                    ctx.stroke();
+                }
+
+                // 写回状态
+                particles[idx + P_X] = nextX;
+                particles[idx + P_Y] = nextY;
+                particles[idx + P_VX] = pvx;
+                particles[idx + P_VY] = pvy;
+                particles[idx + P_LIFE] = life - 1;
+
+                // 边界与生命周期检查
+                if (life <= 0 || nextX < 0 || nextX > width || nextY < 0 || nextY > height) {
+                    resetParticle(i, true);
+                }
+            }
+        }
+
+        requestAnimationFrame(loop);
+    }
+
+    setupCamera();
+
+</script>
+</body>
+</html>
